@@ -1,13 +1,3 @@
----
-title: Kardashev-I Simulador Solar
-emoji: ☀️
-colorFrom: yellow
-colorTo: orange
-sdk: docker
-app_port: 7860
-pinned: false
----
-
 # Kardashev-I — Simulador Solar Fotovoltaico
 
 Simulador de generación solar FV basado en datos geoespaciales reales, geometría solar e irradiancia POA (modelo Jensen + clear-sky Ineichen).
@@ -137,9 +127,9 @@ Kardashev-I/
 
 ## Autores
 
-- Emil Winkler
-- Andres Riojas
-- Carlos Ramirez
-- David Bueno
-- Marco Reyes
-- Elsa Lazcano
+- **Emil Winkler Partida** ([@emilwinkp](https://github.com/emilwinkp))
+- **Andrés Riojas Garza** ([@ariojasg](https://github.com/ariojasg))
+- **Marco Antonio Reyes Minjarez** ([@marcoreyess22](https://github.com/marcoreyess22))
+- **David Alfonso Bueno Nachon** ([@davidbueno06](https://github.com/davidbueno06))
+- **Carlos Emiliano Ramiréz Martínez** ([@carlos-rmz](https://github.com/carlos-rmz))
+- **Elsa Laura Lazcano González** ([@elsalazcano](https://github.com/elsalazcano))
