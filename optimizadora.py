@@ -22,7 +22,8 @@ for paneles in range(0, 601, 25):
             "solar": "paneles": paneles, 
             "pilas": pilas, "fraccion": fraccion, 
             "reserva": reserva, "J": r["j_objetivo"], 
-            "no_suministrada_kwh": r["no_suministrada_kwh"]})
+            "no_suministrada_kwh": r["no_suministrada_kwh"]
+            })
 tabla = pd.DataFrame(resultados)
 mejor = tabla.loc[tabla['J'].idxmin()]
 tabla.to_csv("resultados_barrido.csv", index=False)

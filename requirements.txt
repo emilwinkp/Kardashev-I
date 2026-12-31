@@ -9,3 +9,4 @@ timezonefinder
 requests
 openpyxl
 gunicorn
+matplotlib
