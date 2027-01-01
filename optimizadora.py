@@ -19,7 +19,7 @@ for paneles in range(0, 601, 25):
             cap_respaldo_max_kwh=reserva, costo_no_suministrada=100
          )
          resultados.append({ 
-            "solar": "paneles": paneles, 
+            "paneles": paneles, 
             "pilas": pilas, "fraccion": fraccion, 
             "reserva": reserva, "J": r["j_objetivo"], 
             "no_suministrada_kwh": r["no_suministrada_kwh"]
