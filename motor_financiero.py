@@ -110,6 +110,68 @@ def _costo_mensual_cfe(tarifa, mes, kwh_mes, e_base, e_int, e_punta,
     return energia + demanda, cargo_fijo, True
 
 
+def _operar_banco_unico(pot, dem, kvarh, periodos, apagones,
+                        capacidad_kwh, reserva_kwh):
+    """Opera un banco de capacidad FIJA, compartido entre respaldo y uso diario.
+
+    Hay un solo estado de carga, así que la energía guardada nunca supera la
+    capacidad comprada. ``reserva_kwh`` es la parte que se aparta para apagones:
+    el uso diario (descarga en Punta) no baja de ese nivel; un apagón sí puede
+    usar todo el banco. La carga se conserva de un día a otro.
+
+    Returns
+    -------
+    dict con listas por bloque de 15 min (``compra``, ``reactiva``,
+    ``desperdicio``, ``no_suministrada``, en kWh / kVArh) y ``descarga_total``.
+    """
+    capacidad = float(capacidad_kwh)
+    reserva = min(float(reserva_kwh or 0), capacidad)
+    soc = reserva   # el año inicia con la reserva cargada
+
+    compra, reactiva, desperdicio, no_suministrada = [], [], [], []
+    descarga_total = 0.0
+
+    for i in range(len(dem)):
+        if i > 0 and i % 96 == 0:
+            capacidad *= (1 - DEGRADACION_DIARIA)
+            reserva = min(reserva, capacidad)
+            soc = min(soc, capacidad)
+
+        solar_kwh = pot[i] / 1000 * 0.25
+        faltante = max(0.0, dem[i] - solar_kwh)
+        sobrante = max(0.0, solar_kwh - dem[i])
+
+        # El excedente solar carga el banco; lo que no cabe se desperdicia.
+        carga = min(sobrante * EFICIENCIA_CARGA, max(0.0, capacidad - soc))
+        soc += carga
+        desperdicio.append(max(0.0, sobrante - carga / EFICIENCIA_CARGA))
+
+        # Un apagón puede vaciar el banco; en Punta se respeta la reserva.
+        if apagones[i]:
+            disponible = soc
+        elif periodos[i] == 'Punta':
+            disponible = max(0.0, soc - reserva)
+        else:
+            disponible = 0.0
+        entregado = min(faltante, disponible * EFICIENCIA_DESCARGA)
+        soc -= entregado / EFICIENCIA_DESCARGA
+        descarga_total += entregado / EFICIENCIA_DESCARGA
+        faltante -= entregado
+
+        # Sin red, lo que falta no se compra: es energía no suministrada.
+        compra.append(0.0 if apagones[i] else faltante)
+        no_suministrada.append(faltante if apagones[i] else 0.0)
+        reactiva.append(0.0 if apagones[i] else kvarh[i])
+
+    return {
+        'compra': compra,
+        'reactiva': reactiva,
+        'desperdicio': desperdicio,
+        'no_suministrada': no_suministrada,
+        'descarga_total': descarga_total,
+    }
+
+
 def simular_financiero(df_solar, df_demanda, num_paneles, area,
                        costo_panel_m2, costo_pila,
                        cap_respaldo_max_kwh=500, num_apagones=30,
@@ -117,7 +179,8 @@ def simular_financiero(df_solar, df_demanda, num_paneles, area,
                        precio_base=None, precio_intermedio=None, precio_punta=None,
                        cargo_capacidad=None, cargo_distribucion=None,
                        tasa_inflacion=None, tasa_descuento=None,
-                       horizonte=HORIZONTE_ANIOS, tarifa_id=None):
+                       horizonte=HORIZONTE_ANIOS, tarifa_id=None,
+                       cant_pilas=None, costo_no_suministrada=0.0):
     """Simula la operación del sistema FV+baterías y evalúa el proyecto.
 
     Parameters
@@ -130,11 +193,23 @@ def simular_financiero(df_solar, df_demanda, num_paneles, area,
         Para el costo de paneles (área total = num_paneles * area).
     costo_panel_m2, costo_pila : float
         Supuestos económicos editables (MXN).
+    cant_pilas : int, optional
+        Número de pilas de ``CAP_PILA_KWH``. Si es ``None`` (default), el banco
+        se dimensiona automáticamente, como siempre. Si se da, se simula ESE
+        banco: respaldo y uso diario comparten su capacidad, y
+        ``cap_respaldo_max_kwh`` es la parte reservada para apagones.
+    costo_no_suministrada : float
+        Costo (MXN/kWh) de la demanda no atendida durante apagones. Solo se
+        usa junto con ``cant_pilas``.
 
     Returns
     -------
     dict con KPIs, DataFrames de recibos, resumen mensual y recomendaciones.
     """
+    banco_fijo = cant_pilas is not None
+    if banco_fijo and (cant_pilas < 0 or int(cant_pilas) != cant_pilas):
+        raise ValueError("cant_pilas debe ser un entero mayor o igual a 0.")
+
     # ── Tarifa CFE seleccionada: define la FORMA DE COBRAR del recibo ──
     # Si no se da (o no existe), se usa el comportamiento histórico GDMTH horario
     # con cargos por demanda, para no romper a quienes llamen sin tarifa.
@@ -209,7 +284,9 @@ def simular_financiero(df_solar, df_demanda, num_paneles, area,
     demanda_pico_kw = df['Energia_kWh'].max() * 4   # kWh/15min → kW
     energia_apagon = demanda_pico_kw * duracion_horas_apagon
 
-    if quiere_bateria:
+    if banco_fijo:
+        sizing_diario_requerido = int(cant_pilas) * CAP_PILA_KWH
+    elif quiere_bateria:
         sizing_diario_requerido = max(sizing_punta, energia_apagon, cap_respaldo_max_kwh)
     else:
         sizing_diario_requerido = 0
@@ -232,80 +309,100 @@ def simular_financiero(df_solar, df_demanda, num_paneles, area,
     periodos = df['periodo_cfe'].values
     apagones = df['apagon'].values
 
-    # ── Bucle de operación quinceminutal (estrategia autoconsumo puro) ──
-    for i in range(n_total):
-        if i > 0 and i % 96 == 0:
-            cap_respaldo *= (1 - DEGRADACION_DIARIA)
-            soc_diario = 0  # reinicio de medianoche
+    no_suministrada_sis = no_suministrada_base = 0.0
+    if banco_fijo:
+        op = _operar_banco_unico(pot.tolist(), dem.tolist(), kvarh.tolist(),
+                                 periodos.tolist(), apagones.tolist(),
+                                 sizing_diario_requerido, cap_respaldo_max_kwh)
+        compra_kwh_red_lista = op['compra']
+        potencia_kw_red_lista = [c / 0.25 for c in op['compra']]
+        reactive_kvarh_lista = op['reactiva']
+        energia_desperdiciada_lista = op['desperdicio']
+        descarga_total_kwh = op['descarga_total']
+        no_suministrada_sis = sum(op['no_suministrada'])
+        no_suministrada_base = float(dem[apagones].sum())
+    else:
+        # ── Bucle de operación quinceminutal (estrategia autoconsumo puro) ──
+        for i in range(n_total):
+            if i > 0 and i % 96 == 0:
+                cap_respaldo *= (1 - DEGRADACION_DIARIA)
+                soc_diario = 0  # reinicio de medianoche
 
-        solar_kw = pot[i] / 1000
-        reactive_kvarh = kvarh[i]
-        tarifa = periodos[i]
-        apagon = apagones[i]
+            solar_kw = pot[i] / 1000
+            reactive_kvarh = kvarh[i]
+            tarifa = periodos[i]
+            apagon = apagones[i]
 
-        solar_kwh = solar_kw * 0.25
-        demanda_kwh = dem[i]
-        compra_red_kwh = 0
-        desperdicio_bloque_kwh = 0
-
-        if apagon:
-            if solar_kwh >= demanda_kwh:
-                sobrante = solar_kwh - demanda_kwh
-                espacio_respaldo = max(0, cap_respaldo - soc_respaldo)
-                carga_real = min(sobrante * EFICIENCIA_CARGA, espacio_respaldo)
-                soc_respaldo += carga_real
-                sobrante_neto = sobrante - (carga_real / EFICIENCIA_CARGA)
-                desperdicio_bloque_kwh = max(0, sobrante_neto)
-            else:
-                deficit = demanda_kwh - solar_kwh
-                descarga = deficit / EFICIENCIA_DESCARGA
-                prev_soc = soc_respaldo
-                soc_respaldo = max(0, soc_respaldo - descarga)
-                descarga_total_kwh += (prev_soc - soc_respaldo)
+            solar_kwh = solar_kw * 0.25
+            demanda_kwh = dem[i]
             compra_red_kwh = 0
-            reactive_kvarh = 0
-        else:
-            # P1: autoconsumo instantáneo
-            energia_faltante_planta = max(0, demanda_kwh - solar_kwh)
-            solar_sobrante = max(0, solar_kwh - demanda_kwh)
+            desperdicio_bloque_kwh = 0
 
-            if solar_sobrante > 0:
-                # P2: rellenar respaldo de apagones
-                if soc_respaldo < cap_respaldo:
-                    espacio_respaldo = cap_respaldo - soc_respaldo
-                    carga_respaldo = min(solar_sobrante * EFICIENCIA_CARGA, espacio_respaldo)
-                    soc_respaldo += carga_respaldo
-                    solar_sobrante -= (carga_respaldo / EFICIENCIA_CARGA)
+            if apagon:
+                if solar_kwh >= demanda_kwh:
+                    sobrante = solar_kwh - demanda_kwh
+                    espacio_respaldo = max(0, cap_respaldo - soc_respaldo)
+                    carga_real = min(sobrante * EFICIENCIA_CARGA, espacio_respaldo)
+                    soc_respaldo += carga_real
+                    sobrante_neto = sobrante - (carga_real / EFICIENCIA_CARGA)
+                    desperdicio_bloque_kwh = max(0, sobrante_neto)
+                else:
+                    deficit = demanda_kwh - solar_kwh
+                    descarga = deficit / EFICIENCIA_DESCARGA
+                    prev_soc = soc_respaldo
+                    soc_respaldo = max(0, soc_respaldo - descarga)
+                    descarga_total_kwh += (prev_soc - soc_respaldo)
+                compra_red_kwh = 0
+                reactive_kvarh = 0
+            else:
+                # P1: autoconsumo instantáneo
+                energia_faltante_planta = max(0, demanda_kwh - solar_kwh)
+                solar_sobrante = max(0, solar_kwh - demanda_kwh)
 
-                # P3: rellenar banco diario
                 if solar_sobrante > 0:
-                    espacio_diario = max(0, cap_diaria_virtual_max - soc_diario)
-                    carga_diaria_real = min(solar_sobrante * EFICIENCIA_CARGA, espacio_diario)
-                    soc_diario += carga_diaria_real
-                    solar_sobrante -= (carga_diaria_real / EFICIENCIA_CARGA)
+                    # P2: rellenar respaldo de apagones
+                    if soc_respaldo < cap_respaldo:
+                        espacio_respaldo = cap_respaldo - soc_respaldo
+                        carga_respaldo = min(solar_sobrante * EFICIENCIA_CARGA, espacio_respaldo)
+                        soc_respaldo += carga_respaldo
+                        solar_sobrante -= (carga_respaldo / EFICIENCIA_CARGA)
 
-                # P4: curtailment
-                desperdicio_bloque_kwh = max(0, solar_sobrante)
+                    # P3: rellenar banco diario
+                    if solar_sobrante > 0:
+                        espacio_diario = max(0, cap_diaria_virtual_max - soc_diario)
+                        carga_diaria_real = min(solar_sobrante * EFICIENCIA_CARGA, espacio_diario)
+                        soc_diario += carga_diaria_real
+                        solar_sobrante -= (carga_diaria_real / EFICIENCIA_CARGA)
 
-            compra_red_kwh = energia_faltante_planta
+                    # P4: curtailment
+                    desperdicio_bloque_kwh = max(0, solar_sobrante)
 
-            # Descarga del banco diario en tarifa Punta
-            if tarifa == 'Punta' and compra_red_kwh > 0:
-                descarga_real = min(compra_red_kwh, soc_diario * EFICIENCIA_DESCARGA)
-                soc_diario -= (descarga_real / EFICIENCIA_DESCARGA)
-                descarga_total_kwh += (descarga_real / EFICIENCIA_DESCARGA)
-                compra_red_kwh -= descarga_real
+                compra_red_kwh = energia_faltante_planta
 
-        compra_kwh_red_lista.append(compra_red_kwh)
-        potencia_kw_red_lista.append(compra_red_kwh / 0.25)
-        reactive_kvarh_lista.append(reactive_kvarh)
-        energia_desperdiciada_lista.append(desperdicio_bloque_kwh)
+                # Descarga del banco diario en tarifa Punta
+                if tarifa == 'Punta' and compra_red_kwh > 0:
+                    descarga_real = min(compra_red_kwh, soc_diario * EFICIENCIA_DESCARGA)
+                    soc_diario -= (descarga_real / EFICIENCIA_DESCARGA)
+                    descarga_total_kwh += (descarga_real / EFICIENCIA_DESCARGA)
+                    compra_red_kwh -= descarga_real
+
+            compra_kwh_red_lista.append(compra_red_kwh)
+            potencia_kw_red_lista.append(compra_red_kwh / 0.25)
+            reactive_kvarh_lista.append(reactive_kvarh)
+            energia_desperdiciada_lista.append(desperdicio_bloque_kwh)
 
     df['compra_red_kwh'] = compra_kwh_red_lista
     df['potencia_red_kw'] = potencia_kw_red_lista
     df['reactive_red_kvarh'] = reactive_kvarh_lista
     df['energia_desperdiciada_kwh'] = energia_desperdiciada_lista
-    df['potencia_original_kw'] = df['Energia_kWh'] / 0.25
+
+    # Consumo del recibo base (sin sistema). Con banco fijo, durante un apagón la
+    # planta tampoco le compra a CFE: si no, los apagones contarían como ahorro.
+    df['base_kwh'] = df['Energia_kWh']
+    df['base_kvarh'] = df['Energia_kVArh']
+    if banco_fijo:
+        df.loc[df['apagon'], ['base_kwh', 'base_kvarh']] = 0.0
+    df['potencia_original_kw'] = df['base_kwh'] / 0.25
 
     # ── Recibos mensuales: con sistema vs base ──
     recibo_sis = []
@@ -347,21 +444,21 @@ def simular_financiero(df_solar, df_demanda, num_paneles, area,
         })
 
         # --- Base (sin sistema) ---
-        eb = df_mes[df_mes['periodo_cfe'] == 'Base']['Energia_kWh'].sum()
-        ei = df_mes[df_mes['periodo_cfe'] == 'Intermedio']['Energia_kWh'].sum()
-        ep = df_mes[df_mes['periodo_cfe'] == 'Punta']['Energia_kWh'].sum()
+        eb = df_mes[df_mes['periodo_cfe'] == 'Base']['base_kwh'].sum()
+        ei = df_mes[df_mes['periodo_cfe'] == 'Intermedio']['base_kwh'].sum()
+        ep = df_mes[df_mes['periodo_cfe'] == 'Punta']['base_kwh'].sum()
 
         dem_max_b = df_mes['potencia_original_kw'].max()
         dem_punta_b = df_mes[df_mes['periodo_cfe'] == 'Punta']['potencia_original_kw'].max()
         if pd.isna(dem_punta_b):
             dem_punta_b = 0
 
-        kwh_b = df_mes['Energia_kWh'].sum()
+        kwh_b = df_mes['base_kwh'].sum()
         subtotal_b, cargo_fijo_b, aplica_fp_b = _costo_mensual_cfe(
             tarifa_sel, mes, kwh_b, eb, ei, ep,
             dem_max_b, dem_punta_b, p_base, p_int, p_punta, c_cap, c_dist)
 
-        kvarh_b = df_mes['Energia_kVArh'].sum()
+        kvarh_b = df_mes['base_kvarh'].sum()
         fp_b = (kwh_b / np.sqrt(kwh_b ** 2 + kvarh_b ** 2) if kwh_b > 0 else 1.0)
         efecto_fp_b = (subtotal_b * _factor_potencia_efecto(fp_b)
                        if aplica_fp_b else 0.0)
@@ -394,6 +491,10 @@ def simular_financiero(df_solar, df_demanda, num_paneles, area,
 
     ahorro_anual = (df_recibo_base['Total_CFE_MXN'].sum()
                     - df_recibo_sis['Total_CFE_MXN'].sum())
+    if banco_fijo:
+        # Valor de la demanda que el sistema sí atiende durante los apagones.
+        ahorro_anual += ((no_suministrada_base - no_suministrada_sis)
+                         * float(costo_no_suministrada))
 
     area_total = num_paneles * area
     costo_total_paneles = area_total * costo_panel_m2
@@ -437,7 +538,7 @@ def simular_financiero(df_solar, df_demanda, num_paneles, area,
         pct_desperdicio=pct_desperdicio, ahorro_anual=ahorro_anual,
         fp_sis=df_recibo_sis['FP_Mensual'].min(),
         sizing=sizing_diario_requerido, cant_pilas=cant_pilas,
-        cobertura=cobertura,
+        cobertura=cobertura, banco_fijo=banco_fijo,
     )
 
     return {
@@ -460,13 +561,16 @@ def simular_financiero(df_solar, df_demanda, num_paneles, area,
         'pct_desperdicio': pct_desperdicio,
         'dinero_tirado': dinero_tirado,
         'descarga_total_kwh': descarga_total_kwh,
+        # None cuando el banco se dimensiona solo: ese modo no la contabiliza.
+        'no_suministrada_kwh': no_suministrada_sis if banco_fijo else None,
         'cobertura': cobertura,
         'recomendaciones': recomendaciones,
     }
 
 
 def _generar_recomendaciones(payback_anios, npv, roi_pct, pct_desperdicio,
-                             ahorro_anual, fp_sis, sizing, cant_pilas, cobertura):
+                             ahorro_anual, fp_sis, sizing, cant_pilas, cobertura,
+                             banco_fijo=False):
     """Genera recomendaciones de inversión basadas en reglas sobre los KPIs."""
     recs = []
 
@@ -536,6 +640,12 @@ def _generar_recomendaciones(payback_anios, npv, roi_pct, pct_desperdicio,
             'texto': ("Sistema sin baterías (autoconsumo directo): no se dimensionó "
                       "banco. Activa respaldo (kWh) o apagones para incluir "
                       "almacenamiento y arbitraje de tarifa punta."),
+        })
+    elif banco_fijo:
+        recs.append({
+            'tipo': 'info',
+            'texto': (f"Banco evaluado: {cant_pilas} pila(s) de {CAP_PILA_KWH} kWh "
+                      f"({sizing:,.0f} kWh en total)."),
         })
     else:
         recs.append({
